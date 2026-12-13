@@ -11,13 +11,85 @@
 #include <sys/time.h>
 
 #include <ctime>
+#include <cmath>
 #include <mutex>
 
 #include "cpu/ppc/ppc_jit.h"
 #include "kernel/hooks.h"
 #include "kernel/process.h"
+#ifdef COCAINE_CLASSIX_EXPERIMENT
+#include "audio/classic_sound.h"
+#include "audio/classic_sound_file.h"
+#include "kernel/classic68k.h"
+#include "kernel/classic_qd.h"
+#include "kernel/classic_fs.h"
+#endif
 
 namespace {
+
+#ifdef COCAINE_CLASSIX_EXPERIMENT
+class ClassicManagerPlayback final : public ClassicSoundPlayback {
+ public:
+  explicit ClassicManagerPlayback(std::shared_ptr<classic_sound::FilePlayback> playback)
+      : playback_(std::move(playback)) {}
+  bool busy() const override { return playback_->busy(); }
+  void stop() override { playback_->stop(); }
+  void set_gain(float left, float right) override { playback_->set_gain(left, right); }
+  uint32_t current_time() const override { return playback_->current_time(); }
+  uint32_t end_time() const override { return playback_->end_time(); }
+
+ private:
+  std::shared_ptr<classic_sound::FilePlayback> playback_;
+};
+
+class ClassicDoublePlayback final : public ClassicDoubleBufferPlayback {
+ public:
+  ClassicDoublePlayback(std::shared_ptr<classic_sound::DoubleBufferPlayback> playback, double rate)
+      : playback_(std::move(playback)), rate_(rate) {}
+  bool submit(unsigned index, std::span<const uint8_t> bytes, uint32_t channels,
+              uint32_t bits, bool last) override {
+    std::vector<float> samples;
+    if (!classic_sound::decode_pcm(bytes.data(), bytes.size(), channels, bits, samples)) {
+      std::fprintf(stderr, "cocaine: invalid 68k Sound Manager double-buffer PCM samples\n");
+      return false;
+    }
+    const char* trace_sound = std::getenv("COCAINE_CLASSIX_TRACE_SOUND");
+    if ((!trace_sound || std::strcmp(trace_sound, "0") != 0) &&
+        (diagnostic_buffers_ < 2 || !reported_signal_)) {
+      float peak = 0;
+      for (float sample : samples) peak = std::max(peak, std::abs(sample));
+      if (diagnostic_buffers_ < 2 || peak > 0) {
+        std::fprintf(stderr, "cocaine: 68k Sound Manager double-buffer PCM buffer=%u "
+                             "frames=%zu channels=%u bits=%u rate=%.2f peak=%.4f\n",
+                     index, samples.size() / channels, channels, bits, rate_, peak);
+        if (diagnostic_buffers_ < 2) ++diagnostic_buffers_;
+        if (peak > 0) reported_signal_ = true;
+      }
+    }
+    return playback_->submit(index, std::move(samples), channels, last);
+  }
+  bool start() override { return classic_sound::start_double_buffer_playback(playback_); }
+  bool take_completed(unsigned& index, bool& last) override {
+    if (!playback_->take_completed(index, last)) return false;
+    if (++completed_buffers_ % 64 == 0 || last)
+      classic_sound::report_double_buffer_timing(playback_);
+    return true;
+  }
+  bool busy() const override { return playback_->busy(); }
+  void stop() override {
+    classic_sound::report_double_buffer_timing(playback_);
+    playback_->stop();
+  }
+  void set_gain(float left, float right) override { playback_->set_gain(left, right); }
+
+ private:
+  std::shared_ptr<classic_sound::DoubleBufferPlayback> playback_;
+  double rate_;
+  unsigned diagnostic_buffers_ = 0;
+  unsigned completed_buffers_ = 0;
+  bool reported_signal_ = false;
+};
+#endif
 
 enum HostCallId : u16 {
   kBzero = 1,
@@ -122,6 +194,11 @@ bool Process::setup_commpage(std::string& err) {
     }
     routine(0xFC0, kCompareAndSwap64);
     routine(0x1000, kMemsetPattern);
+    // The copies and fills, done without leaving translated code: some
+    // programs call them millions of times a second.
+    ppc_jit_inline_call(kBzero, [](PPCState& s) { memset(s.mem + s.gpr[3], 0, s.gpr[4]); });
+    ppc_jit_inline_call(kBcopy, [](PPCState& s) { memmove(s.mem + s.gpr[4], s.mem + s.gpr[3], s.gpr[5]); });
+    ppc_jit_inline_call(kMemmove, [](PPCState& s) { memmove(s.mem + s.gpr[3], s.mem + s.gpr[4], s.gpr[5]); });
     routine(0x1140, kNothing);  // bigcopy, only ever reached from the real bcopy
 
     // pthread_getspecific(key): the thread pointer lives in SPRG3.
@@ -153,6 +230,24 @@ bool Process::setup_commpage(std::string& err) {
       const u8 code[] = {0xCD, kX86HostCallVector, (u8)id, (u8)(id >> 8), 0xC3};  // int; id; ret
       memcpy(mem_.host(base + offset), code, sizeof code);
     };
+    // The copies and fills, done without leaving translated code. The
+    // arguments are on the stack above the return address; memset(p, 0, n)
+    // jumps to bzero and hands back what it returns, so that is p.
+    auto arg = [](const X86State& s, u32 k) {
+      u32 v;
+      memcpy(&v, s.mem + s.reg[X86State::ESP] + 4 + 4 * k, 4);
+      return v;
+    };
+    static decltype(arg) args = arg;
+    x86_jit_inline_call(kBzero, [](X86State& s) {
+      memset(s.mem + args(s, 0), 0, args(s, 1));
+      s.reg[X86State::EAX] = args(s, 0);
+    });
+    x86_jit_inline_call(kBcopy, [](X86State& s) { memmove(s.mem + args(s, 1), s.mem + args(s, 0), args(s, 2)); });
+    x86_jit_inline_call(kMemmove, [](X86State& s) {
+      memmove(s.mem + args(s, 0), s.mem + args(s, 1), args(s, 2));
+      s.reg[X86State::EAX] = args(s, 0);
+    });
     {  // where a guest function cocaine calls returns to (hooks.cpp)
       const u8 back[4] = {0xCD, kX86HostCallVector, (u8)kGuestReturnCall, (u8)(kGuestReturnCall >> 8)};
       memcpy(mem_.host(kX86GuestReturnAddr), back, 4);
@@ -209,21 +304,30 @@ bool Process::setup_commpage(std::string& err) {
 
 // Every lock a guest thread can hold while running guest code. The forking
 // thread holds them all across the fork, so that in the child, where it is the
-// only thread, none is left taken by a thread that no longer exists.
+// only thread, none is left taken by a thread that no longer exists. In the
+// order the others take them: a translator holds its own lock while it asks
+// guest memory where a region is (and guest memory tells the translators of a
+// change before taking its own), so the translators' come first. Taking guest
+// memory's first left a fork waiting for a translator that was waiting for
+// guest memory: Python's threads test hung that way about one run in eight.
 void Process::lock_for_fork(bool take) {
   if (take) {
     g_wide_atomics.lock();
-    mem_.fork_lock(true);
     x86_bus_lock(true);
     ppc_jit_fork_lock(true);
     x86_jit_fork_lock(true);
+    mem_.fork_lock(true);
+    semaphores_mu_.lock();
+    aio_.mu.lock();
     panel_fork_lock(true);
   } else {
     panel_fork_lock(false);
+    aio_.mu.unlock();
+    semaphores_mu_.unlock();
+    mem_.fork_lock(false);
     x86_jit_fork_lock(false);
     ppc_jit_fork_lock(false);
     x86_bus_lock(false);
-    mem_.fork_lock(false);
     g_wide_atomics.unlock();
   }
 }
@@ -231,6 +335,91 @@ void Process::lock_for_fork(bool take) {
 // Runs one comm page routine natively. Arguments follow each CPU's normal C
 // calling convention unless noted.
 void Process::host_call(Thread& t, u32 id) {
+#ifdef COCAINE_CLASSIX_EXPERIMENT
+  if (id == kClassicRunCall) {
+    ClassicLaunch* launch = opt_.classic_launch;
+    if (arch_ != Arch::PPC || !launch || launch->started || !guest_symbol("NewGWorld")) {
+      std::fprintf(stderr, "cocaine: invalid or uninitialized Classic QuickDraw bootstrap\n");
+      exited_ = true;
+      exit_code_ = 126;
+      return;
+    }
+    launch->started = true;
+    LeopardClassicQuickDraw quickdraw(*this, t);
+    LeopardClassicFileSystem filesystem(*this, t, launch->working_directory, launch->application_path,
+                                        launch->fork);
+    classic_sound::clear_soundbase();
+    unsigned sound_blocks = 0;
+    const ClassicSoundBaseOutput sound_output = [&](std::span<const uint8_t> bytes,
+                                                    uint32_t first, uint8_t volume) {
+      std::vector<float> samples;
+      if (!classic_sound::decode_soundbase(bytes.data(), bytes.size(), first, samples)) {
+        std::fprintf(stderr, "cocaine: invalid 68k SoundBase sample format\n");
+        return false;
+      }
+      classic_sound::set_system_volume(volume);
+      const char* trace_sound = std::getenv("COCAINE_CLASSIX_TRACE_SOUND");
+      if ((!trace_sound || std::strcmp(trace_sound, "0") != 0) &&
+          (++sound_blocks <= 8 || sound_blocks % 60 == 0)) {
+        float peak = 0;
+        for (float sample : samples) peak = std::max(peak, std::abs(sample));
+        std::fprintf(stderr, "cocaine: 68k SoundBase block=%u samples=%zu rate=22200 "
+                             "peak=%.4f volume=%u start=0x%03x\n",
+                     sound_blocks, samples.size(), peak, volume, first);
+      }
+      return classic_sound::enqueue_soundbase(samples, 60.0 * 370);
+    };
+    const ClassicSoundManagerOutput manager_output =
+        [](std::span<const uint8_t> bytes, uint32_t channels, uint32_t bits,
+           double rate, float left, float right, bool interpolate) -> std::shared_ptr<ClassicSoundPlayback> {
+      classic_sound::FileSound sound;
+      sound.channels = channels;
+      sound.rate = rate;
+      if (!classic_sound::decode_pcm(bytes.data(), bytes.size(), channels, bits, sound.samples)) {
+        std::fprintf(stderr, "cocaine: invalid 68k Sound Manager PCM samples\n");
+        return {};
+      }
+      const char* trace_sound = std::getenv("COCAINE_CLASSIX_TRACE_SOUND");
+      if (!trace_sound || std::strcmp(trace_sound, "0") != 0) {
+        float peak = 0;
+        for (float sample : sound.samples) peak = std::max(peak, std::abs(sample));
+        std::fprintf(stderr, "cocaine: 68k Sound Manager PCM frames=%zu channels=%u "
+                     "bits=%u rate=%.2f peak=%.4f gain=%.3f/%.3f\n",
+                     sound.samples.size() / channels, channels, bits, rate, peak, left, right);
+      }
+      auto playback = std::make_shared<classic_sound::FilePlayback>(
+          std::move(sound), left, right, interpolate);
+      if (!classic_sound::start_file_playback(playback)) {
+        std::fprintf(stderr, "cocaine: cannot start 68k Sound Manager playback\n");
+        return {};
+      }
+      return std::make_shared<ClassicManagerPlayback>(std::move(playback));
+    };
+    const ClassicDoubleBufferOutput double_output =
+        [](double rate, float left, float right) -> std::shared_ptr<ClassicDoubleBufferPlayback> {
+      auto playback = std::make_shared<classic_sound::DoubleBufferPlayback>(rate, left, right);
+      return std::make_shared<ClassicDoublePlayback>(std::move(playback), rate);
+    };
+    int status = run_classic68k(launch->fork, launch->resources,
+                                launch->max_instructions, launch->trace, &quickdraw, &filesystem,
+                                sound_output, launch->integrated, manager_output, double_output);
+    classic_sound::clear_soundbase();
+    if (!quickdraw.finish()) status = 126;
+    if (launch->integrated) {
+      const auto resolution = launch->integrated->restart_resolution();
+      if (resolution[0] && resolution[1]) {
+        // Leopard's exit syscall ends the host directly, without returning to main.
+        std::fprintf(stderr, "COCAINE_CLASSIC_RESTART=%ux%u\n", resolution[0], resolution[1]);
+        std::fprintf(stderr, "cocaine: restarting with a %ux%u guest display\n",
+                     resolution[0], resolution[1]);
+        std::fflush(stderr);
+        status = 75;
+      }
+    }
+    t.ppc.gpr[3] = (u32)status;
+    return;
+  }
+#endif
   if (id >= kHookCallBase) {  // a library function cocaine supplies itself
     run_hook(t, id - kHookCallBase);
     return;

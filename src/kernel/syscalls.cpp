@@ -6,8 +6,10 @@
 // host has 64) and, for PowerPC, byte order.
 
 #include <fcntl.h>
+#include <CommonCrypto/CommonDigest.h>
 #include <mach/mach.h>
 #include <poll.h>
+#include <semaphore.h>
 #include <sys/event.h>
 #include <net/if.h>
 #include <sys/ioctl.h>
@@ -18,6 +20,7 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/uio.h>
+#include <sys/xattr.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -93,6 +96,13 @@ const char* bsd_name(u32 n) {
     case 234: return "getxattr";
     case 237: return "fsetxattr";
     case 240: return "listxattr";
+    case 268: return "sem_open";
+    case 269: return "sem_close";
+    case 270: return "sem_unlink";
+    case 271: return "sem_wait";
+    case 272: return "sem_trywait";
+    case 273: return "sem_post";
+    case 420: return "sem_wait_nocancel";
     case 279: return "stat_extended";
     case 280: return "lstat_extended";
     case 281: return "fstat_extended";
@@ -104,6 +114,15 @@ const char* bsd_name(u32 n) {
     case 343: return "fstat64_extended";
     case 294: return "shared_region_check_np";
     case 327: return "issetugid";
+    case 313: return "aio_fsync";
+    case 314: return "aio_return";
+    case 315: return "aio_suspend";
+    case 316: return "aio_cancel";
+    case 317: return "aio_error";
+    case 318: return "aio_read";
+    case 319: return "aio_write";
+    case 320: return "lio_listio";
+    case 421: return "aio_suspend_nocancel";
     case 338: return "stat64";
     case 339: return "fstat64";
     case 340: return "lstat64";
@@ -140,6 +159,7 @@ SysRet result(long r) { return r < 0 ? SysRet::err(errno) : SysRet::ok((u32)r); 
 // Mach traps, which just return a value in r3.
 void Process::ppc_syscall(Thread& t) {
   PPCState& s = t.ppc;
+  if (bluebox_syscall(t)) return;
   SysArgs a;
   a.big_endian = true;
   for (int i = 0; i < 8; i++) a.w[i] = s.gpr[3 + i];
@@ -186,6 +206,12 @@ void Process::ppc_syscall(Thread& t) {
 void Process::ppc_fast_trap(Thread& t, u32 num) {
   PPCState& s = t.ppc;
   switch (num) {
+    case 0x6005:
+    case 0x6006:
+    case 0x6007:
+    case 0x7FFA:
+      bluebox_fast_trap(t, num);
+      break;
     case 0x7FF1:  // set this thread's pthread pointer; user code reads it back as SPRG3
       s.sprg3 = s.gpr[3];
       break;
@@ -345,7 +371,27 @@ SysRet Process::sys_mmap(u32 addr, u32 len, u32 prot, u32 flags, s32 fd, u64 off
 
 // The 32-bit layouts of struct stat: the original one, and the "64-bit inode"
 // one that the stat64 calls return.
-void Process::write_stat(u32 buf, const struct stat& st, bool wide) {
+// Files that every guest, not only one told it is root, must find owned by
+// root. Security's module directory: securityd (root) makes the system
+// databases, and a user's program won't read them unless root owns them
+// ("MDS Error: bad system DB file"), so it can't load the modules that check
+// certificates; QuickTime Player then crashed checking its own signature.
+bool Process::shown_as_root(const std::string& host) const {
+  if (opt_.sysroot.empty()) return false;
+  // fstat's path comes from the host kernel, with links resolved.
+  static const std::string real_root = [this] {
+    char real[PATH_MAX];
+    return std::string(realpath(opt_.sysroot.c_str(), real) ? real : opt_.sysroot);
+  }();
+  for (const std::string& root : {opt_.sysroot, real_root}) {
+    const std::string dir = root + "/private/var/tmp/mds/system";
+    if (host.compare(0, dir.size(), dir) == 0 && (host.size() == dir.size() || host[dir.size()] == '/'))
+      return true;
+  }
+  return false;
+}
+
+void Process::write_stat(u32 buf, const struct stat& st, bool wide, bool root_owned) {
   GuestWriter w(mem_, buf);
   w.u32_((u32)st.st_dev);
   if (wide) {
@@ -359,7 +405,7 @@ void Process::write_stat(u32 buf, const struct stat& st, bool wide) {
   }
   // A daemon told it is root finds the files it made (really ours) to be
   // root's, as it expects of them.
-  const bool ours = opt_.as_root && st.st_uid == getuid();
+  const bool ours = (opt_.as_root || root_owned) && st.st_uid == getuid();
   w.u32_(ours ? 0 : st.st_uid);
   w.u32_(ours ? 0 : st.st_gid);
   w.u32_((u32)st.st_rdev);
@@ -386,7 +432,7 @@ SysRet Process::sys_stat(const std::string& path, u32 buf, bool follow, bool wid
   const std::string host = host_path(path, follow);
   if ((follow ? stat(host.c_str(), &st) : lstat(host.c_str(), &st)) != 0) return SysRet::err(errno);
   if (!mem_.range_ok(buf, wide ? 108 : 96)) return SysRet::err(EFAULT);
-  write_stat(buf, st, wide);
+  write_stat(buf, st, wide, shown_as_root(host));
   return SysRet::ok();
 }
 
@@ -394,13 +440,20 @@ SysRet Process::sys_fstat(int fd, u32 buf, bool wide) {
   struct stat st;
   if (fstat(fd, &st) != 0) return SysRet::err(errno);
   if (!mem_.range_ok(buf, wide ? 108 : 96)) return SysRet::err(EFAULT);
-  write_stat(buf, st, wide);
+  char path[PATH_MAX];
+  const bool root_owned = S_ISREG(st.st_mode) && fcntl(fd, F_GETPATH, path) == 0 && shown_as_root(path);
+  write_stat(buf, st, wide, root_owned);
   return SysRet::ok();
 }
 
 SysRet Process::sys_fcntl(int fd, u32 cmd, u32 arg) {
   switch (cmd) {
-    case 0:   // F_DUPFD
+    case 0: {  // F_DUPFD
+      std::lock_guard<std::mutex> lock(semaphores_mu_);
+      const int copy = fcntl(fd, F_DUPFD, (int)arg);
+      if (copy >= 0 && semaphores_.count((u32)fd)) semaphores_.insert((u32)copy);
+      return result(copy);
+    }
     case 1:   // F_GETFD
     case 2:   // F_SETFD
     case 3:   // F_GETFL
@@ -646,6 +699,75 @@ SysRet Process::bsd_syscall(Thread& t, u32 num, SysArgs& a) {
       _exit(status);
     }
 
+    // POSIX semaphore names live in the host kernel, not in the file system.
+    // Namespace them by user and system root so guests cannot open or unlink
+    // semaphores belonging to native applications.
+    case 268:
+    case 270: {
+      const std::string name = path_arg();
+      if (bad) {
+        r = SysRet::err(EFAULT);
+        break;
+      }
+      if (name.size() >= 31) {
+        r = SysRet::err(ENAMETOOLONG);
+        break;
+      }
+      const std::string key = std::to_string(getuid()) + ":" +
+                              std::to_string(opt_.sysroot.size()) + ":" + opt_.sysroot + name;
+      unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+      CC_SHA256(key.data(), (CC_LONG)key.size(), digest);
+      char host_name[30] = "/coc";
+      for (int i = 0; i < 12; i++)
+        std::snprintf(host_name + 4 + 2 * i, sizeof host_name - 4 - 2 * i, "%02x", digest[i]);
+      if (num == 270) {
+        r = result(sem_unlink(host_name));
+        break;
+      }
+      const int flags = a.i();
+      const mode_t mode = (mode_t)a.u();
+      const unsigned value = a.u();
+      std::lock_guard<std::mutex> lock(semaphores_mu_);
+      sem_t* sem = sem_open(host_name, flags, mode, value);
+      if (sem == SEM_FAILED) {
+        r = SysRet::err(errno);
+        break;
+      }
+      const uintptr_t handle = reinterpret_cast<uintptr_t>(sem);
+      if (handle > UINT32_MAX) {
+        if (sem_close(sem) != 0) log_warn("cannot close host semaphore: %s", strerror(errno));
+        r = SysRet::err(EOVERFLOW);
+        break;
+      }
+      semaphores_.insert((u32)handle);
+      r = SysRet::ok((u32)handle);
+      break;
+    }
+    case 269:
+    case 271:
+    case 272:
+    case 273:
+    case 420: {
+      const u32 handle = a.u();
+      std::unique_lock<std::mutex> lock(semaphores_mu_);
+      if (!semaphores_.count(handle)) {
+        r = SysRet::err(EBADF);
+        break;
+      }
+      sem_t* sem = reinterpret_cast<sem_t*>((uintptr_t)handle);
+      if (num == 269) {
+        const int status = sem_close(sem);
+        if (status == 0) semaphores_.erase(handle);
+        r = result(status);
+        break;
+      }
+      lock.unlock();
+      if (num == 273) r = result(sem_post(sem));
+      else if (num == 272) r = result(sem_trywait(sem));
+      else r = result(sem_wait(sem));
+      break;
+    }
+
     // ---- files ----
     case 3:
     case 396: {  // read
@@ -738,9 +860,14 @@ SysRet Process::bsd_syscall(Thread& t, u32 num, SysArgs& a) {
       break;
     }
     case 6:
-    case 399:  // close
-      r = result(::close(a.i()));
+    case 399: {  // close
+      const int fd = a.i();
+      std::lock_guard<std::mutex> lock(semaphores_mu_);
+      const int status = ::close(fd);
+      if (status == 0) semaphores_.erase((u32)fd);
+      r = result(status);
       break;
+    }
     case 199: {  // lseek
       const int fd = a.i();
       const s64 offset = (s64)a.q();
@@ -749,10 +876,23 @@ SysRet Process::bsd_syscall(Thread& t, u32 num, SysArgs& a) {
       r = pos < 0 ? SysRet::err(errno) : SysRet::ok64((u64)pos);
       break;
     }
-    case 41: r = result(dup(a.i())); break;
+    case 41: {
+      const int from = a.i();
+      std::lock_guard<std::mutex> lock(semaphores_mu_);
+      const int fd = dup(from);
+      if (fd >= 0 && semaphores_.count((u32)from)) semaphores_.insert((u32)fd);
+      r = result(fd);
+      break;
+    }
     case 90: {
       const int from = a.i(), to = a.i();
-      r = result(dup2(from, to));
+      std::lock_guard<std::mutex> lock(semaphores_mu_);
+      const int fd = dup2(from, to);
+      if (fd >= 0 && from != to) {
+        if (semaphores_.count((u32)from)) semaphores_.insert((u32)to);
+        else semaphores_.erase((u32)to);
+      }
+      r = result(fd);
       break;
     }
     case 92:
@@ -1066,15 +1206,77 @@ SysRet Process::bsd_syscall(Thread& t, u32 num, SysArgs& a) {
       r = sys_socket_call(num, a);
       break;
 
-    // Extended attributes: none.
+    // ---- asynchronous I/O (aio.cpp) ----
+    case 313: case 314: case 315: case 316: case 317: case 318: case 319: case 320: case 421:
+      r = sys_aio(num, a);
+      break;
+
+    // Extended attributes: descriptor-based Finder and resource metadata only.
     case 240:  // listxattr
     case 241:  // flistxattr
       r = SysRet::ok(0);
       break;
     case 234:  // getxattr
-    case 235:  // fgetxattr
       r = SysRet::err(ENOATTR);
       break;
+    case 235: {  // fgetxattr
+      const int fd = a.i();
+      const std::string name = path_arg();
+      const u32 buffer = a.u(), size = a.u(), position = a.u();
+      const int options = a.i();
+      if (bad || (size && !mem_.range_ok(buffer, size))) {
+        r = SysRet::err(EFAULT);
+      } else if (name != XATTR_RESOURCEFORK_NAME && name != XATTR_FINDERINFO_NAME) {
+        r = SysRet::err(ENOATTR);
+      } else {
+        r = result(fgetxattr(fd, name.c_str(), size ? mem_.host(buffer) : nullptr,
+                            size, position, options));
+      }
+      break;
+    }
+    case 237: {  // fsetxattr
+      const int fd = a.i();
+      const std::string name = path_arg();
+      const u32 buffer = a.u(), size = a.u(), position = a.u();
+      const int options = a.i();
+      struct stat status{};
+      char path[PATH_MAX], resolved[PATH_MAX], root[PATH_MAX];
+      if (bad || (size && !mem_.range_ok(buffer, size))) {
+        r = SysRet::err(EFAULT);
+      } else if ((name != XATTR_RESOURCEFORK_NAME && name != XATTR_FINDERINFO_NAME) ||
+                 (name == XATTR_FINDERINFO_NAME && size != 32) || position || options) {
+        r = SysRet::err(EPERM);
+      } else if (fstat(fd, &status) < 0) {
+        r = SysRet::err(errno);
+      } else if ((!S_ISREG(status.st_mode) ||
+                  (status.st_nlink != 1)) &&
+                 !(name == XATTR_FINDERINFO_NAME && S_ISDIR(status.st_mode))) {
+        r = SysRet::err(EPERM);
+      } else {
+        const int flags = fcntl(fd, F_GETFL);
+        if (flags < 0) {
+          r = SysRet::err(errno);
+        } else if ((flags & O_ACCMODE) == O_RDONLY &&
+                   !(name == XATTR_FINDERINFO_NAME && S_ISDIR(status.st_mode))) {
+          r = SysRet::err(EBADF);
+        } else if (fcntl(fd, F_GETPATH, path) < 0 || !realpath(path, resolved) ||
+                   !realpath(opt_.sysroot.c_str(), root)) {
+          r = SysRet::err(errno);
+        } else {
+          const std::string filename(resolved), sysroot(root);
+          const std::string prefix = sysroot + "/";
+          const std::string writable = prefix + ".cocaine/";
+          if (filename.compare(0, prefix.size(), prefix) == 0 &&
+              filename.compare(0, writable.size(), writable) != 0) {
+            r = SysRet::err(EROFS);
+          } else {
+            r = result(fsetxattr(fd, name.c_str(), size ? mem_.host(buffer) : nullptr,
+                                size, 0, 0));
+          }
+        }
+      }
+      break;
+    }
 
     // ---- identity ----
     case 20: r = SysRet::ok((u32)getpid()); break;

@@ -4,6 +4,59 @@
 import AppKit
 import Foundation
 
+struct ClassicAppSettings: Equatable {
+  static let resolutions = ["640x480", "800x600", "1024x768", "1152x864", "1280x720",
+    "1280x800", "1280x960", "1280x1024", "1360x768", "1440x900", "1600x1200",
+    "1680x1050", "1920x1080", "1920x1200", "2560x1440", "2560x1600", "3840x2160"]
+  static let interpolations = [
+    (value: "nearest", title: "Nearest Neighbor"),
+    (value: "bilinear", title: "Bilinear"),
+    (value: "catmull-rom", title: "Bicubic (Catmull-Rom)"),
+    (value: "mitchell", title: "Mitchell-Netravali"),
+    (value: "bspline", title: "Cubic B-Spline"),
+    (value: "lanczos", title: "Lanczos")]
+
+  var guestResolution = ""
+  var viewResolution = ""
+  var scale = "1"
+  var interpolation = "nearest"
+
+  init() {}
+
+  init?(dictionary: [String: Any]) {
+    for key in ["guestResolution", "viewResolution", "scale", "interpolation"]
+      where dictionary[key] != nil && !(dictionary[key] is String) { return nil }
+    guestResolution = dictionary["guestResolution"] as? String ?? ""
+    viewResolution = dictionary["viewResolution"] as? String ?? ""
+    scale = dictionary["scale"] as? String ?? "1"
+    interpolation = dictionary["interpolation"] as? String ?? "nearest"
+    guard (guestResolution.isEmpty || Self.resolutions.contains(guestResolution)),
+          (viewResolution.isEmpty || Self.resolutions.contains(viewResolution)),
+          (1...9).map({ String($0) }).contains(scale) || ["fit", "integer", "view"].contains(scale),
+          scale != "view" || !viewResolution.isEmpty,
+          Self.interpolations.contains(where: { $0.value == interpolation }) else { return nil }
+  }
+
+  var dictionary: [String: String] {
+    ["guestResolution": guestResolution, "viewResolution": viewResolution,
+     "scale": scale, "interpolation": interpolation]
+  }
+
+  func environment(inherited: [String: String], integrated: Bool) -> [String: String] {
+    var result: [String: String] = [:]
+    if !guestResolution.isEmpty && inherited["COCAINE_DISPLAY"] == nil {
+      result["COCAINE_DISPLAY"] = guestResolution
+    }
+    if integrated {
+      for (key, value) in [("COCAINE_VIEWER_SCALE", scale),
+                          ("COCAINE_CLASSIC_VIEW_SIZE", viewResolution),
+                          ("COCAINE_CLASSIC_INTERPOLATION", interpolation)]
+        where inherited[key] == nil && !value.isEmpty { result[key] = value }
+    }
+    return result
+  }
+}
+
 /// Which half of a universal program to run.
 enum RunMode: String, CaseIterable, Identifiable {
   case auto, powerpc, intel
@@ -23,6 +76,13 @@ enum RunMode: String, CaseIterable, Identifiable {
     case .intel: return ["--arch", "i386"]
     }
   }
+  func supports(_ architectures: Architectures) -> Bool {
+    switch self {
+    case .auto: return !architectures.intersection([.powerpc, .intel, .classic68k]).isEmpty
+    case .powerpc: return architectures.contains(.powerpc) || architectures.contains(.classic68k)
+    case .intel: return architectures.contains(.intel)
+    }
+  }
 }
 
 /// The CPUs a program has code for.
@@ -32,17 +92,19 @@ struct Architectures: OptionSet {
   static let intel = Architectures(rawValue: 2)
   static let modern = Architectures(rawValue: 4)  // 64-bit only: not for cocaine
   static let classicPEF = Architectures(rawValue: 8)
+  static let classic68k = Architectures(rawValue: 16)
 
   var description: String {
     var names: [String] = []
     if contains(.powerpc) { names.append(contains(.classicPEF) ? "PowerPC (PEF/CFM)" : "PowerPC") }
     if contains(.intel) { names.append("32-bit Intel") }
+    if contains(.classic68k) { names.append("68k (Classic)") }
     if contains(.modern) { names.append("64-bit") }
     return names.isEmpty ? "nothing cocaine can run" : names.joined(separator: " and ")
   }
 
-  /// Read the program's Mach-O or PowerPC PEF header (for an app, its main program's).
-  static func of(_ url: URL) -> Architectures {
+  /// Read the program's executable header, or inspect a Classic resource fork.
+  static func of(_ url: URL, classicInspector: String? = nil) -> Architectures {
     var exe = url
     if let bundle = Bundle(url: url), let main = bundle.executableURL {
       exe = main
@@ -50,6 +112,13 @@ struct Architectures: OptionSet {
     guard let handle = try? FileHandle(forReadingFrom: exe) else { return [] }
     defer { try? handle.close() }
     let head = handle.readData(ofLength: 4096)
+    if head.isEmpty, let classicInspector,
+       FileManager.default.isExecutableFile(atPath: classicInspector) {
+      let info = Shell.capture(classicInspector, ["--info", exe.path])
+      if info.status == 0 && info.output.contains("kind:         Classic CODE resources") {
+        return .classic68k
+      }
+    }
     guard head.count >= 8 else { return [] }
     func be32(_ at: Int) -> UInt32 {
       guard at + 4 <= head.count else { return 0 }
@@ -119,6 +188,7 @@ final class AppModel: ObservableObject {
   }
   var sysrootPath: String { sysrootChoice.isEmpty ? checkoutPath + "/sysroots/10.5" : sysrootChoice }
   var binaryPath: String { checkoutPath + "/build/cocaine" }
+  var classixBinaryPath: String { checkoutPath + "/build/classix/cocaine" }
   var keysFile: String { sysrootPath + "/.cocaine/osk" }
   private var builtCommitFile: String { checkoutPath + "/build/.built-commit" }
 
@@ -131,6 +201,7 @@ final class AppModel: ObservableObject {
   @Published private(set) var lastCheck: Date?
   @Published private(set) var checkFailed = false
   @Published private(set) var binaryExists = false
+  @Published private(set) var classixBinaryExists = false
   @Published private(set) var builtCommit: String?
   @Published private(set) var sysrootReady = false
   @Published private(set) var keysInstalled = false
@@ -143,10 +214,30 @@ final class AppModel: ObservableObject {
 
   // Running programs.
   @Published var target: URL? {
-    didSet { targetArchitectures = target.map(Architectures.of) ?? [] }
+    didSet {
+      updateTargetArchitectures()
+      loadClassicSettings()
+    }
   }
   @Published private(set) var targetArchitectures: Architectures = []
   @Published var mode: RunMode = .auto
+  @Published var integratedClassic68k: Bool {
+    didSet { UserDefaults.standard.set(integratedClassic68k, forKey: "integratedClassic68k") }
+  }
+  @Published var classicSettings = ClassicAppSettings() {
+    didSet {
+      if !loadingClassicSettings, let target {
+        Self.saveClassicSettings(classicSettings, for: target)
+      }
+    }
+  }
+  private var loadingClassicSettings = false
+  @Published var integratedOSX: Bool {
+    didSet { UserDefaults.standard.set(integratedOSX, forKey: "integratedOSX") }
+  }
+  @Published var traceClassixDrawing: Bool {
+    didSet { UserDefaults.standard.set(traceClassixDrawing, forKey: "traceClassixDrawing") }
+  }
   @Published private(set) var running = false
   private var runCommand: RunningCommand?
 
@@ -154,11 +245,14 @@ final class AppModel: ObservableObject {
     let defaults = UserDefaults.standard
     checkoutPath = defaults.string(forKey: "checkoutPath") ?? Self.enclosingCheckout() ?? Self.defaultCheckout
     sysrootChoice = defaults.string(forKey: "sysrootPath") ?? ""
+    integratedClassic68k = defaults.bool(forKey: "integratedClassic68k")
+    integratedOSX = defaults.bool(forKey: "integratedOSX")
+    traceClassixDrawing = defaults.bool(forKey: "traceClassixDrawing")
     if let last = defaults.stringArray(forKey: "recents")?.first, FileManager.default.fileExists(atPath: last) {
       target = URL(fileURLWithPath: last)
-      targetArchitectures = Architectures.of(URL(fileURLWithPath: last))
     }
     refresh()
+    loadClassicSettings()
   }
 
   var isBuilt: Bool { binaryExists }
@@ -171,9 +265,21 @@ final class AppModel: ObservableObject {
   }
   @Published private(set) var binaryDate: Date?
   @Published private(set) var headDate: Date?
-  var isReady: Bool { binaryExists && sysrootReady }
+  var isReadyForTarget: Bool {
+    guard sysrootReady else { return false }
+    return !targetArchitectures.intersection([.classicPEF, .classic68k]).isEmpty
+      ? classixBinaryExists : binaryExists
+  }
+  var canRunTarget: Bool {
+    target != nil && isReadyForTarget && mode.supports(targetArchitectures)
+  }
 
   // MARK: Looking
+
+  private func updateTargetArchitectures() {
+    let inspector = classixBinaryExists ? classixBinaryPath : binaryPath
+    targetArchitectures = target.map { Architectures.of($0, classicInspector: inspector) } ?? []
+  }
 
   /// Looks at what's on disk again: quick, no network.
   func refresh() {
@@ -193,6 +299,8 @@ final class AppModel: ObservableObject {
       behind = nil
     }
     binaryExists = fm.isExecutableFile(atPath: binaryPath)
+    classixBinaryExists = fm.isExecutableFile(atPath: classixBinaryPath)
+    updateTargetArchitectures()
     binaryDate = (try? fm.attributesOfItem(atPath: binaryPath))?[.modificationDate] as? Date
     if hasCheckout, let stamp = TimeInterval(Shell.capture("git", ["log", "-1", "--format=%ct"], in: checkoutPath).output) {
       headDate = Date(timeIntervalSince1970: stamp)
@@ -368,6 +476,66 @@ final class AppModel: ObservableObject {
     return "800x600"
   }
 
+  static func classicDisplayForRun(_ target: URL, inherited: [String: String],
+                                  defaults: UserDefaults = .standard) -> String? {
+    guard inherited["COCAINE_DISPLAY"] == nil else { return nil }
+    let display = classicSettingsForApp(target, defaults: defaults).guestResolution
+    return display.isEmpty ? nil : display
+  }
+
+  static func rememberClassicDisplay(_ display: String, for target: URL,
+                                    defaults: UserDefaults = .standard) {
+    var settings = classicSettingsForApp(target, defaults: defaults)
+    settings.guestResolution = display
+    saveClassicSettings(settings, for: target, defaults: defaults)
+  }
+
+  static func classicSettingsForApp(_ target: URL, defaults: UserDefaults = .standard) -> ClassicAppSettings {
+    if !defaults.synchronize() { NSLog("cocaine: cannot refresh saved Classic app settings") }
+    let key = target.standardizedFileURL.resolvingSymlinksInPath().path
+    if let saved = defaults.dictionary(forKey: "classicAppSettings")?[key] {
+      if let dictionary = saved as? [String: Any], let settings = ClassicAppSettings(dictionary: dictionary) {
+        return settings
+      }
+      NSLog("cocaine: invalid saved Classic app settings; using defaults")
+      return ClassicAppSettings()
+    }
+    var legacy: [String: Any] = [:]
+    legacy["guestResolution"] = defaults.dictionary(forKey: "classicDisplayResolutions")?[key]
+    let scale = defaults.string(forKey: "classicPixelScale") ?? "1"
+    legacy["scale"] = scale == "actual" ? "1" : scale
+    if let settings = ClassicAppSettings(dictionary: legacy) { return settings }
+    NSLog("cocaine: invalid legacy Classic app settings; using defaults")
+    return ClassicAppSettings()
+  }
+
+  static func saveClassicSettings(_ settings: ClassicAppSettings, for target: URL,
+                                 defaults: UserDefaults = .standard) {
+    if !defaults.synchronize() { NSLog("cocaine: cannot refresh saved Classic app settings") }
+    let key = target.standardizedFileURL.resolvingSymlinksInPath().path
+    var apps = defaults.dictionary(forKey: "classicAppSettings") ?? [:]
+    apps[key] = settings.dictionary
+    defaults.set(apps, forKey: "classicAppSettings")
+    var displays = defaults.dictionary(forKey: "classicDisplayResolutions") ?? [:]
+    displays[key] = settings.guestResolution.isEmpty ? nil : settings.guestResolution
+    defaults.set(displays, forKey: "classicDisplayResolutions")
+    if !defaults.synchronize() { NSLog("cocaine: cannot save Classic app settings") }
+  }
+
+  private func loadClassicSettings() {
+    loadingClassicSettings = true
+    classicSettings = target.map { Self.classicSettingsForApp($0) } ?? ClassicAppSettings()
+    loadingClassicSettings = false
+  }
+
+  func setClassicViewResolution(_ resolution: String) {
+    var settings = classicSettings
+    settings.viewResolution = resolution
+    if !resolution.isEmpty { settings.scale = "view" }
+    else if settings.scale == "view" { settings.scale = "1" }
+    classicSettings = settings
+  }
+
   static func viewerDoubleForRun(_ target: URL, inherited: [String: String]) -> String? {
     guard inherited["COCAINE_VIEWER_DOUBLE"] == nil, isGhostReconDemo(target) else { return nil }
     return "1"
@@ -382,14 +550,53 @@ final class AppModel: ObservableObject {
   }
 
   func run() async {
-    guard let target, !running, isReady else { return }
+    guard let target, !running, canRunTarget else { return }
+    let isClassicPEF = targetArchitectures.contains(.classicPEF)
+    let isClassic68k = targetArchitectures.contains(.classic68k)
+    let executablePath = isClassicPEF || isClassic68k ? classixBinaryPath : binaryPath
     remember(target)
     runLog.clear()
     let args = mode.arguments + [target.path]
     runLog.add("cocaine \(args.joined(separator: " "))")
+    if isClassicPEF {
+      runLog.add("Using the experimental Classix PEF/CFM path...")
+    }
+    if isClassic68k { runLog.add("Using the experimental Classic 68k runtime...") }
     running = true
     stopPressed = false
     var environment = ["COCAINE_SYSROOT": sysrootPath]
+    if isClassic68k {
+      environment["COCAINE_CLASSIC_68K"] = "1"
+      environment["COCAINE_CLASSIC_QD_BRIDGE"] = "1"
+      environment["COCAINE_CLASSIC_PRESENT"] = "1"
+      environment["COCAINE_CLASSIC_INTEGRATED"] = integratedClassic68k ? "1" : "0"
+      environment.merge(classicSettings.environment(inherited: Shell.environment,
+                                                    integrated: integratedClassic68k)) { _, configured in configured }
+      if integratedClassic68k {
+        runLog.add("Using experimental macOS-integrated windows and menus...")
+      }
+    }
+    if isClassicPEF {
+      environment["COCAINE_CLASSIX_PEF"] = "1"
+      if traceClassixDrawing {
+        environment["COCAINE_CLASSIX_TRACE_DRAWING"] = "1"
+      }
+      if let trace = environment["COCAINE_CLASSIX_TRACE_DRAWING"] ??
+          Shell.environment["COCAINE_CLASSIX_TRACE_DRAWING"],
+         !trace.isEmpty, trace.first != "0" {
+        runLog.add("Tracing QuickDraw drawing...")
+      }
+      if Shell.environment["COCAINE_FAULT_CODE"] == nil {
+        environment["COCAINE_FAULT_CODE"] = "1"
+      }
+      runLog.add("Capturing host fault details...")
+    }
+    if !isClassicPEF && !isClassic68k {
+      environment["COCAINE_INTEGRATED"] = integratedOSX ? "1" : "0"
+      if integratedOSX {
+        runLog.add("Using experimental macOS-integrated windows and menus...")
+      }
+    }
     if let display = Self.displayForRun(target, inherited: Shell.environment) {
       environment["COCAINE_DISPLAY"] = display
       runLog.add("Using an 800 x 600 display for Ghost Recon Demo...")
@@ -402,12 +609,31 @@ final class AppModel: ObservableObject {
       environment["COCAINE_GL_LEGACY_TEXTURE_FILTER"] = legacyFilter
       runLog.add("Using legacy texture filtering for Halo...")
     }
-    let command = RunningCommand(binaryPath, args, environment: environment)
-    runCommand = command
     let log = runLog
-    let status = await command.run { log.add($0) }
+    var command: RunningCommand
+    var status: Int32
+    while true {
+      command = RunningCommand(executablePath, args, environment: environment)
+      runCommand = command
+      status = await command.run { log.add($0) }
+      if isClassic68k, self.target == target { loadClassicSettings() }
+      guard isClassic68k, !stopPressed, status == 75,
+            command.terminationReason == .exit,
+            let display = command.classicRestartDisplay else { break }
+      Self.rememberClassicDisplay(display, for: target)
+      let settings = Self.classicSettingsForApp(target)
+      environment.merge(settings.environment(inherited: Shell.environment,
+                                             integrated: integratedClassic68k)) { _, configured in configured }
+      if self.target == target { loadClassicSettings() }
+      environment["COCAINE_DISPLAY"] = display
+      runLog.add("Restarting with a \(display) guest display...")
+    }
     runLog.add("")
-    runLog.add(stopPressed ? "Stopped..." : status == 0 ? "Complete..." : "Ended - exit status \(status)...")
+    let result = stopPressed ? "Stopped..." :
+      status == 0 ? "Complete..." :
+      command.terminationReason == .uncaughtSignal ? "Ended - signal \(status)..." :
+      "Ended - exit status \(status)..."
+    runLog.add(result)
     running = false
     runCommand = nil
   }

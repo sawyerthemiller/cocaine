@@ -82,7 +82,9 @@ bool is_method_name(const char* name) { return (name[0] == '-' || name[0] == '+'
 // `methods` are kept (named without the category), for the libraries whose
 // methods cocaine takes over.
 bool read_exports(const std::string& path, u64 slice_offset, bool big_endian, u32& text_vmaddr, u32& text_fileoff,
-                  std::vector<std::pair<std::string, u32>>& out, const std::unordered_set<std::string>& methods) {
+                  std::vector<std::pair<std::string, u32>>& out,
+                  std::vector<std::pair<std::string, u32>>& data,
+                  const std::unordered_set<std::string>& methods) {
   const int fd = open(path.c_str(), O_RDONLY);
   if (fd < 0) return false;
   auto read_at = [&](u64 at, u64 n, std::vector<u8>& buf) {
@@ -128,19 +130,25 @@ bool read_exports(const std::string& path, u64 slice_offset, bool big_endian, u3
       const u8 type = n[4], sect = n[5];
       // Defined in the first section (__text), not a debugging entry.
       if (strx + 1 >= strs.size()) continue;
-      const bool method = is_method_name((const char*)&strs[strx]);
+      const char* symbol = (const char*)&strs[strx];
+      const bool method = is_method_name(symbol);
       if (strs[strx] != '_' && !method) continue;
-      if ((type & 0xE0) || (type & 0x0E) != 0x0E || sect != 1) continue;
+      if ((type & 0xE0) || (type & 0x0E) != 0x0E || !sect) continue;
       if (method && methods.empty()) continue;
-      const u32 from = method ? strx : strx + 1;
-      std::string name((const char*)&strs[from], strnlen((const char*)&strs[from], strs.size() - from));
       if (method) {
+        if (sect != 1) continue;
+        std::string name(symbol, strnlen(symbol, strs.size() - strx));
         name = without_category(name);
         if (!methods.count(name)) continue;
-      } else if (!(type & 0x11) && name != "VFBSelectMode") {
-        continue;  // a function must be external, or private to the library's own files
+        out.emplace_back(name, value);
+      } else {
+        if (strx + 1 >= strs.size()) continue;
+        const std::string name((const char*)&strs[strx + 1],
+                               strnlen((const char*)&strs[strx + 1], strs.size() - strx - 1));
+        if (!(type & 0x11) && name != "VFBSelectMode" && name != "_CGSFlushWindowRegion")
+          continue;
+        (sect == 1 ? out : data).emplace_back(name, value);
       }
-      out.emplace_back(name, value);
     }
   }
   close(fd);
@@ -261,26 +269,30 @@ bool ends_with(const std::string& s, const char* suffix) {
 // Every list of libraries whose functions cocaine supplies.
 typedef const HookLibrary* (*HookList)(size_t&);
 constexpr HookList kHookLists[] = {gl_hook_libraries, al_hook_libraries, audio_hook_libraries,
-                                   display_hook_libraries, panel_hook_libraries};
+                                   display_hook_libraries, menu_hook_libraries, window_hook_libraries,
+#ifdef COCAINE_CLASSIX_EXPERIMENT
+                                   classix_hook_libraries,
+#endif
+                                   panel_hook_libraries};
 
-// The library at `path`, if it is one of those.
-const HookLibrary* hook_library_for(const std::string& path, bool powerpc) {
-  const HookLibrary* lib = nullptr;
+// The libraries at `path`, if any feature takes them over.
+std::vector<const HookLibrary*> hook_libraries_for(const std::string& path, bool powerpc) {
+  std::vector<const HookLibrary*> out;
   for (HookList list : kHookLists) {
     size_t nlibs = 0;
     const HookLibrary* libs = list(nlibs);
     for (size_t k = 0; k < nlibs; k++) {
       if (!powerpc && !libs[k].intel) continue;
-      if (ends_with(path, libs[k].suffix)) lib = &libs[k];
+      if (ends_with(path, libs[k].suffix)) out.push_back(&libs[k]);
     }
   }
-  return lib;
+  return out;
 }
 
 // The Objective-C methods cocaine takes over in the library at `path`.
 std::unordered_set<std::string> wanted_methods(const std::string& path, bool powerpc) {
   std::unordered_set<std::string> out;
-  if (const HookLibrary* lib = hook_library_for(path, powerpc)) {
+  for (const HookLibrary* lib : hook_libraries_for(path, powerpc)) {
     for (size_t k = 0; k < lib->count; k++) {
       if (is_method_name(lib->specs[k].name)) out.insert(without_category(lib->specs[k].name));
     }
@@ -414,44 +426,55 @@ void Process::note_code_mapping(u32 at, u32 len, int fd, u64 offset) {
   }
 
   // Is it one whose functions cocaine supplies?
-  const HookLibrary* lib = hook_library_for(img.path, powerpc);
+  // Several features may take over different functions of one library (the
+  // window server's display and integrated windows both use CoreGraphics).
+  const std::vector<const HookLibrary*> libs_here = hook_libraries_for(img.path, powerpc);
 
-  if (lib) {
+  if (!libs_here.empty()) {
     if (!read_image(img) || !img.usable) return;
     std::unordered_map<std::string, void (*)(GuestCall&)> mine;
     std::unordered_set<std::string> keep;
-    for (size_t k = 0; k < lib->count; k++) {
-      const std::string name = without_category(lib->specs[k].name);
-      mine[name] = lib->specs[k].fn;
-      if (lib->specs[k].keep) keep.insert(name);
-    }
-    // A library taken over whole or not at all: its stand-ins only make
-    // sense together, so each must be there, once, inside this mapping.
+    std::vector<std::string> prefixes;
     bool plant = true;
-    if (lib->whole) {
-      std::unordered_map<std::string, int> found;
-      for (const auto& [name, addr] : img.exports) {
-        const u32 where = addr + img.slide;
-        if (mine.count(name) && where >= at && (u64)where + 8 <= (u64)at + len) found[name]++;
-      }
-      for (size_t k = 0; k < lib->count && plant; k++) {
+    for (const HookLibrary* lib : libs_here) {
+      for (size_t k = 0; k < lib->count; k++) {
         const std::string name = without_category(lib->specs[k].name);
-        const int n = found.count(name) ? found[name] : 0;
-        if (n == 1) continue;
-        plant = false;
-        static std::atomic<bool> said{false};
-        if (!said.exchange(true)) {
-          log_warn("this %s is not the one cocaine knows (%s is %s): %s", strrchr(lib->suffix, '/') + 1, name.c_str(),
-                   n ? "there more than once" : "missing", lib->whole);
+        mine[name] = lib->specs[k].fn;
+        if (lib->specs[k].keep) keep.insert(name);
+      }
+      if (*lib->prefix) prefixes.emplace_back(lib->prefix);
+      if (lib->whole) {
+        std::unordered_map<std::string, int> found;
+        for (const auto& [name, addr] : img.exports) {
+          const u32 where = addr + img.slide;
+          if (mine.count(name) && where >= at && (u64)where + 8 <= (u64)at + len) found[name]++;
+        }
+        for (size_t k = 0; k < lib->count && plant; k++) {
+          const std::string name = without_category(lib->specs[k].name);
+          const int n = found.count(name) ? found[name] : 0;
+          if (n == 1) continue;
+          plant = false;
+          static std::atomic<bool> said{false};
+          if (!said.exchange(true)) {
+            log_warn("this %s is not the one cocaine knows (%s is %s): %s",
+                     strrchr(lib->suffix, '/') + 1, name.c_str(),
+                     n ? "there more than once" : "missing", lib->whole);
+          }
         }
       }
     }
-    const size_t pl = strlen(lib->prefix);
     u32 taken = 0;
     for (const auto& [name, addr] : img.exports) {
       if (!plant) break;
       auto it = mine.find(name);
-      if (it == mine.end() && (!pl || name.compare(0, pl, lib->prefix) != 0)) continue;
+      bool prefixed = false;
+      for (const std::string& prefix : prefixes) {
+        if (name.compare(0, prefix.size(), prefix) == 0) {
+          prefixed = true;
+          break;
+        }
+      }
+      if (it == mine.end() && !prefixed) continue;
       const u32 where = addr + img.slide;
       if (where < at || where + 4 > at + len) continue;
       // The private mode record layout below is known only for this build.
@@ -599,10 +622,15 @@ void display_mode_selected(GuestCall& c) {
   if (!r && !found) log_warn("cannot read the virtual display's selected mode");
   c.ret(r);
 }
+// Programs such as iMovie HD ask CoreGraphics whether the display is Quartz
+// Extreme (OpenGL accelerated) and warn when it says no. The virtual display
+// has no such answer of its own, but the host's GPU draws every OpenGL call.
+void display_accelerated(GuestCall& c) { c.ret(1); }
 const HookSpec kDisplay[] = {{"CGXUpdateDisplay", display_updated, true},
-                             {"VFBSelectMode", display_mode_selected, true}};
+                             {"VFBSelectMode", display_mode_selected, true},
+                             {"CGDisplayUsesOpenGLAcceleration", display_accelerated, false}};
 const HookLibrary kDisplayLibraries[] = {
-    {"/CoreGraphics.framework/Versions/A/CoreGraphics", "", kDisplay, 2, true},
+    {"/CoreGraphics.framework/Versions/A/CoreGraphics", "", kDisplay, 3, true},
 };
 }  // namespace
 const HookLibrary* display_hook_libraries(size_t& n) {
@@ -624,7 +652,7 @@ bool Process::read_image(MappedImage& img) {
   u32 text_vmaddr = 0, text_fileoff = 0;
   const bool powerpc = arch_ == Arch::PPC;
   if (!read_exports(img.path, img.slice_offset, powerpc, text_vmaddr, text_fileoff, img.exports,
-                    wanted_methods(img.path, powerpc)))
+                    img.data_exports, wanted_methods(img.path, powerpc)))
     return false;
   // Only the mapping of __TEXT says where the library went.
   img.usable = img.offset == img.slice_offset + text_fileoff;
@@ -634,13 +662,21 @@ bool Process::read_image(MappedImage& img) {
 
 u32 Process::guest_symbol(const std::string& name) {
   std::lock_guard<std::mutex> lk(images_mu_);
+  if (auto hit = symbol_cache_.find(name); hit != symbol_cache_.end()) return hit->second;
+  u32 found = 0;
   for (MappedImage& img : images_) {
     if (!read_image(img)) continue;
     for (const auto& [n, addr] : img.exports) {
-      if (n == name) return addr + img.slide;
+      if (n == name) { found = addr + img.slide; break; }
     }
+    if (found) break;
+    for (const auto& [n, addr] : img.data_exports) {
+      if (n == name) { found = addr + img.slide; break; }
+    }
+    if (found) break;
   }
-  return 0;
+  if (found) symbol_cache_[name] = found;
+  return found;
 }
 
 u32 Process::guest_scratch(u32 bytes) {
@@ -668,7 +704,25 @@ u32 Process::call_guest(Thread& t, u32 fn, std::initializer_list<u32> args) {
 }
 
 u32 Process::call_guest_args(Thread& t, u32 fn, const std::vector<GuestArg>& args) {
+#ifdef COCAINE_CLASSIX_EXPERIMENT
+  u32 result = 0;
+  call_guest_args_checked(t, fn, args, result);
+  return result;
+}
+
+bool Process::call_guest_checked(Thread& t, u32 fn, std::initializer_list<u32> args, u32& result) {
+  std::vector<GuestArg> words;
+  for (u32 a : args) words.push_back({a});
+  return call_guest_args_checked(t, fn, words, result);
+}
+
+bool Process::call_guest_args_checked(Thread& t, u32 fn, const std::vector<GuestArg>& args,
+                                     u32& result) {
+  result = 0;
+  if (!fn) return false;
+#else
   if (!fn) return 0;
+#endif
   if (arch_ != Arch::PPC) {  // the arguments on the stack, and a return address that comes back here
     const X86State saved = t.x86;
     X86State& s = t.x86;
@@ -681,12 +735,18 @@ u32 Process::call_guest_args(Thread& t, u32 fn, const std::vector<GuestArg>& arg
     mem_.w32(args_at - 4, kX86GuestReturnAddr);
     s.eip = fn;
     t.returned = false;
-    run_x86(t);
-    const u32 result = s.reg[X86State::EAX];
+    const int status = run_x86(t);
+    const u32 value = s.reg[X86State::EAX];
     const u64 icount = s.icount;
     t.x86 = saved;
     t.x86.icount = icount;
-    return result;
+#ifdef COCAINE_CLASSIX_EXPERIMENT
+    result = value;
+    return status == 0 && !exited_ && !t.done;
+#else
+    (void)status;
+    return value;
+#endif
   }
   const PPCState saved = t.ppc;
   PPCState& s = t.ppc;
@@ -717,10 +777,16 @@ u32 Process::call_guest_args(Thread& t, u32 fn, const std::vector<GuestArg>& arg
   // by objc_msgSend that way) finds its data from it.
   s.gpr[12] = fn & ~3u;
   t.returned = false;
-  run_ppc(t);
-  const u32 result = s.gpr[3];
+  const int status = run_ppc(t);
+  const u32 value = s.gpr[3];
   const u64 icount = s.icount;
   t.ppc = saved;
   t.ppc.icount = icount;
-  return result;
+#ifdef COCAINE_CLASSIX_EXPERIMENT
+  result = value;
+  return status == 0 && !exited_ && !t.done;
+#else
+  (void)status;
+  return value;
+#endif
 }

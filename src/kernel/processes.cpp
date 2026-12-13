@@ -121,6 +121,7 @@ SysRet Process::sys_fork(Thread& t) {
     }
     forget_pending_signals();  // they were the parent's
     panel_fork_child();        // as was any wait for the file picker
+    aio_fork_child();          // and its asynchronous I/O
     // Nor does a child get its parent's Mach ports, beyond the bootstrap
     // port: the host kernel gave this process a fresh, empty set. Its
     // semaphores and message queues are gone, and the C library, which knows
@@ -201,6 +202,10 @@ SysRet Process::sys_execve(const std::string& path, u32 argv, u32 envp,
   if (!session_name_.empty()) {
     cmd.push_back("--session");
     cmd.push_back(session_name_);
+  }
+  if (!opt_.host_app_path.empty()) {
+    cmd.push_back("--host-app");
+    cmd.push_back(opt_.host_app_path);
   }
   if (g_verbosity > 0) cmd.push_back(g_verbosity > 1 ? "-vv" : "-v");
   if (!args.empty()) {

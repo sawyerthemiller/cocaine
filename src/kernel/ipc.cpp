@@ -485,6 +485,10 @@ void Process::ensure_session_server() {
 
   const std::string root = std::to_string(getpid());
   std::vector<std::string> cmd = {opt_.self_path, "--session-server", root, "--session", name};
+  if (!opt_.host_app_path.empty()) {
+    cmd.push_back("--host-app");
+    cmd.push_back(opt_.host_app_path);
+  }
   if (!opt_.sysroot.empty()) {
     cmd.push_back("--sysroot");
     cmd.push_back(opt_.sysroot);
@@ -553,7 +557,7 @@ void Process::ensure_session_server() {
              mach_error_string(kr));
     mach_port_mod_refs(mach_task_self(), named, MACH_PORT_RIGHT_RECEIVE, -1);
     if (pacing) {
-      munmap(pacing, sizeof *pacing);
+      munmap(pacing, kSessionPacingSize);
       const std::string path = session_pacing_path(name);
       unlink(path.c_str());
       rmdir(path.substr(0, path.rfind('/')).c_str());
@@ -562,6 +566,7 @@ void Process::ensure_session_server() {
   }
   pacing_control_.store(pacing, std::memory_order_release);
   session_name_ = name;
+  session_root_.store(true, std::memory_order_release);  // the program the session is for
   if (g_verbosity > 0) {
     char tmp[PATH_MAX] = "/tmp/";
     confstr(_CS_DARWIN_USER_TEMP_DIR, tmp, sizeof tmp);
