@@ -293,8 +293,34 @@ It requires the Leopard sysroot and skips if that root is unavailable.
 The Classic runtime's named manager tests live in `tests/classic-runtime-*.cpp`;
 the shared fixtures are in `tests/classic-runtime-support.h`, while
 `tests/classic-runtime.cpp` retains the callback and end-to-end harness.
-The [README](../../../README.md#building-and-running) describes configuring
-the optional Classix build and running its `classic-` and `classix-` tests.
+
+The optional Classic build (Classix for PPC, Musashi for 68k) is configured
+and tested separately from the normal one:
+
+```bash
+cmake -S . -B build/classix -G Ninja -DCOCAINE_CLASSIX_EXPERIMENT=ON
+cmake --build build/classix
+ctest --test-dir build/classix --output-on-failure -R '^(classic-|classix-)'
+```
+
+It fetches Classix and Musashi at pinned revisions and links Classix's
+GPLv3-or-later MathLib, CFM/PEF linker and InterfaceLib, and Musashi's 68k
+CPU; the normal build neither fetches nor links them. Review their licenses
+and source obligations before distributing a Classic build. The launcher's
+Download, Update and Rebuild buttons only make the normal build. To try a
+program without the launcher:
+
+```bash
+build/classix/cocaine --info --sysroot sysroots/10.5 /path/to/program
+COCAINE_CLASSIC_68K=1 build/classix/cocaine --max-insns 10000 /path/to/program
+```
+
+The first links and relocates a PEF without running it (and recognizes 68k
+`CODE` resources); the second runs a 68k program for a bounded time. Without
+`--max-insns` there is no practical instruction limit. "Missing resource"
+lines in a Classic run are often an application's normal probes for optional
+resources: one does not by itself mean a crash.
+
 The [Classic execution overview](how-it-works.md#classic-execution-paths)
 distinguishes standalone 68k, Classix PPC and Mixed Mode callbacks.
 

@@ -39,8 +39,9 @@ compatibility.
   conservative guest-address-space snapshot with zero growth, not Classic
   heap-zone capacity. Allocation can still fail if mappings change or host
   resources are exhausted.
-  PPC sound-file playback supports uncompressed samples, but compressed codecs
-  and asynchronous completion callbacks are not implemented.
+  PPC sound plays 8-bit and 16-bit samples, uncompressed sound resources and
+  AIFF files, and tones; compressed codecs and asynchronous completion
+  callbacks are not implemented.
   PPC handle purgeability flags are tracked, but marked blocks are not
   physically purged under memory pressure.
   PPC Memory Manager and resource blocks share reusable heap regions, but the
